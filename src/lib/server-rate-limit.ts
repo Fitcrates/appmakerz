@@ -54,61 +54,89 @@ function checkFallback(key: string, limit: number, windowMs: number): RateLimitR
   return { limited: false, remaining: Math.max(0, limit - current.count), resetAt: current.resetAt };
 }
 
-export async function checkServerRateLimit(input: {
+type RateLimitInput = {
   scope: string;
   identifier: string;
   limit: number;
   windowMs: number;
-}): Promise<RateLimitResult> {
+};
+
+// Netlify Blobs potrafi zawisnąć zamiast rzucić błędem (grudzień 2026: każde wywołanie
+// wisiało do 30 s timeoutu funkcji). Wtedy catch poniżej nigdy nie odpalał i padały
+// wszystkie endpointy z limiterem: czat, licznik wyświetleń, formularze.
+const BLOBS_TIMEOUT_MS = 1500;
+
+export async function checkServerRateLimit(input: RateLimitInput): Promise<RateLimitResult> {
   const key = hashKey(input.scope, input.identifier);
+  let timer: ReturnType<typeof setTimeout> | undefined;
 
   try {
-    const store = getStore({ name: STORE_NAME, consistency: 'strong' });
+    const result = await Promise.race([
+      checkDistributed(key, input),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`Netlify Blobs did not respond within ${BLOBS_TIMEOUT_MS} ms`));
+        }, BLOBS_TIMEOUT_MS);
+      }),
+    ]);
 
-    for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt += 1) {
-      const now = Date.now();
-      const current = await store.getWithMetadata(key, { type: 'json', consistency: 'strong' }) as
-        | { data: RateLimitState; etag: string }
-        | null;
-
-      if (!current || current.data.resetAt <= now) {
-        const resetAt = now + input.windowMs;
-        const next = { count: 1, resetAt };
-        const write = current?.etag
-          ? await store.setJSON(key, next, { onlyIfMatch: current.etag })
-          : await store.setJSON(key, next, { onlyIfNew: true });
-
-        if (write.modified) {
-          return { limited: false, remaining: Math.max(0, input.limit - 1), resetAt };
-        }
-
-        continue;
-      }
-
-      if (current.data.count >= input.limit) {
-        return { limited: true, remaining: 0, resetAt: current.data.resetAt };
-      }
-
-      const nextCount = current.data.count + 1;
-      const write = await store.setJSON(
-        key,
-        { count: nextCount, resetAt: current.data.resetAt },
-        { onlyIfMatch: current.etag },
-      );
-
-      if (write.modified) {
-        return {
-          limited: false,
-          remaining: Math.max(0, input.limit - nextCount),
-          resetAt: current.data.resetAt,
-        };
-      }
+    if (result) {
+      return result;
     }
   } catch (error) {
     if (process.env.NODE_ENV === 'production') {
       console.warn('Distributed rate limit unavailable; using process-local fallback.', error);
     }
+  } finally {
+    clearTimeout(timer);
   }
 
   return checkFallback(key, input.limit, input.windowMs);
+}
+
+// null = wyczerpane próby CAS, wtedy decyduje lokalny fallback.
+async function checkDistributed(key: string, input: RateLimitInput): Promise<RateLimitResult | null> {
+  const store = getStore({ name: STORE_NAME, consistency: 'strong' });
+
+  for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt += 1) {
+    const now = Date.now();
+    const current = await store.getWithMetadata(key, { type: 'json', consistency: 'strong' }) as
+      | { data: RateLimitState; etag: string }
+      | null;
+
+    if (!current || current.data.resetAt <= now) {
+      const resetAt = now + input.windowMs;
+      const next = { count: 1, resetAt };
+      const write = current?.etag
+        ? await store.setJSON(key, next, { onlyIfMatch: current.etag })
+        : await store.setJSON(key, next, { onlyIfNew: true });
+
+      if (write.modified) {
+        return { limited: false, remaining: Math.max(0, input.limit - 1), resetAt };
+      }
+
+      continue;
+    }
+
+    if (current.data.count >= input.limit) {
+      return { limited: true, remaining: 0, resetAt: current.data.resetAt };
+    }
+
+    const nextCount = current.data.count + 1;
+    const write = await store.setJSON(
+      key,
+      { count: nextCount, resetAt: current.data.resetAt },
+      { onlyIfMatch: current.etag },
+    );
+
+    if (write.modified) {
+      return {
+        limited: false,
+        remaining: Math.max(0, input.limit - nextCount),
+        resetAt: current.data.resetAt,
+      };
+    }
+  }
+
+  return null;
 }
